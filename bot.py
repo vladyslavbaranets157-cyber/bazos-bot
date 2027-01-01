@@ -585,9 +585,9 @@ def card_kb(row):
         [{"text": "🚫 Не показывать", "callback_data": f"ign:{row['id']}"}]]})
 
 
-def send_card(chat, row, v, tag):
+def send_card(chat, row, v, tag, kb=None):
     text = card(row, v, tag)
-    kb = card_kb(row)
+    kb = kb or card_kb(row)
     if row["img"] and "empty.gif" not in row["img"]:
         r = tg("sendPhoto", chat_id=chat, photo=row["img"], caption=text[:1000], parse_mode="HTML", reply_markup=kb)
         if r and r.get("ok"):
@@ -652,6 +652,9 @@ def scan_local_all(c, chat, max_alerts=8):
                 tag = "📉 Цена снижена · " + tag
             if chat and not quiet and sent < max_alerts:
                 send_card(chat, row, v, tag)
+                link = json.dumps({"inline_keyboard": [[{"text": "🔗 Открыть объявление", "url": row["url"]}]]})
+                for guest in viewers(c):
+                    send_card(guest, row, v, tag, link)
                 sent += 1
             if chat:
                 c.execute("UPDATE listings SET notified_price=? WHERE id=?", (row["price"], row["id"]))
@@ -1026,7 +1029,9 @@ def on_callback(c, chat, cq):
              "ign": "🚫 Скрыто"}.get(act, "")
     tg("answerCallbackQuery", callback_query_id=cq["id"], **({"text": toast} if toast else {}))
     ask = lambda kind, tid, q: (meta_set(c, "await", f"{kind}:{tid}"), send(chat, q))
-    if act == "menu":
+    if act == "guest":
+        on_guest_decision(c, chat, rest, mid)
+    elif act == "menu":
         open_menu(c, chat, mid, rest)
     elif act == "ox":
         olx_callback(c, chat, mid, rest)
@@ -1099,6 +1104,67 @@ def on_callback(c, chat, cq):
     c.commit()
 
 
+# ---------- guests: market data only, never the owner's trades, favorites, settings or OLX ----------
+GUEST_KB = json.dumps({"keyboard": [["🏆 Топ-10 Братислава"], ["🔥 Топ моделей", "📊 Рынок"]], "resize_keyboard": True})
+
+
+def viewers(c):
+    return [v for v in meta_get(c, "viewers", "").split(",") if v]
+
+
+def on_guest(c, owner, cid, u):
+    """A private chat other than the owner's. Access starts only after the owner approves it."""
+    cq = u.get("callback_query")
+    msg = u.get("message") or (cq or {}).get("message") or {}
+    if msg.get("chat", {}).get("type") != "private":
+        return
+    if cq:
+        tg("answerCallbackQuery", callback_query_id=cq["id"])
+    if cid not in viewers(c):
+        if cq or meta_get(c, "guest_" + cid):  # already asked or refused: stay quiet
+            return
+        who = msg.get("from", {})
+        name = who.get("first_name", "без имени") + (f" (@{who['username']})" if who.get("username") else "")
+        meta_set(c, "guest_" + cid, name[:80])
+        send(owner, f"👤 {esc(name[:80])} просит доступ к объявлениям.\nТвои сделки, избранное, настройки и OLX останутся скрыты.",
+             json.dumps({"inline_keyboard": [[{"text": "✅ Разрешить", "callback_data": f"guest:ok:{cid}"},
+                                              {"text": "🚫 Отклонить", "callback_data": f"guest:no:{cid}"}]]}))
+        send(cid, "⏳ Запрос отправлен владельцу бота. Напишу, когда доступ откроют.")
+        return
+    data = (cq or {}).get("data", "")
+    text = (u.get("message") or {}).get("text", "")
+    if data.startswith("top10:"):
+        day = data == "top10:day"
+        t, _ = top10_text(c, NOW - 86400 if day else None,
+                          "Топ-10 за сутки (Братислава)" if day else "Топ-10 за всё время (Братислава)")
+        send(cid, t.split("\n\n⭐ N")[0])
+    elif cq:  # any other button: not for guests
+        return
+    elif text == "🏆 Топ-10 Братислава":
+        send(cid, *top10_menu())
+    elif text == "🔥 Топ моделей":
+        send(cid, top_text(c), GUEST_KB)
+    elif text == "📊 Рынок":
+        n, a = c.execute("SELECT COUNT(*), COALESCE(SUM(active=1),0) FROM listings").fetchone()
+        send(cid, f"📊 Объявлений в базе: {n}, из них активных: {a}.", GUEST_KB)
+    else:
+        send(cid, "👋 Здесь приходят свежие выгодные объявления из Братиславы. Выбери действие кнопками 👇", GUEST_KB)
+
+
+def on_guest_decision(c, owner, rest, mid):
+    act, _, cid = rest.partition(":")
+    name = esc(meta_get(c, "guest_" + cid, cid))
+    others = [v for v in viewers(c) if v != cid]
+    meta_set(c, "viewers", ",".join(others + [cid] if act == "ok" else others))
+    if act == "ok":
+        send(cid, "✅ Доступ открыт. Свежие объявления будут приходить сюда.", GUEST_KB)
+        show(owner, mid, f"✅ {name}: доступ открыт.",
+             json.dumps({"inline_keyboard": [[{"text": "🚫 Отключить", "callback_data": f"guest:no:{cid}"}]]}))
+    else:
+        show(owner, mid, f"🚫 {name}: доступа нет.",
+             json.dumps({"inline_keyboard": [[{"text": "✅ Разрешить", "callback_data": f"guest:ok:{cid}"}]]}))
+
+
 def process_updates(c, wait=0):
     chat = TG_CHAT_ENV or meta_get(c, "chat_id")
     r = tg("getUpdates", offset=int(meta_get(c, "tg_offset", 0)), timeout=wait)
@@ -1119,6 +1185,7 @@ def process_updates(c, wait=0):
                 else:
                     continue
             if cid != chat:
+                on_guest(c, chat, cid, u)
                 continue
             if cq:
                 on_callback(c, chat, cq)
